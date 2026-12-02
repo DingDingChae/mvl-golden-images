@@ -10,7 +10,7 @@
 // a path or a number, and never the public page.
 import { mkdirSync, readFileSync, writeFileSync, readdirSync, copyFileSync, existsSync, statSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
-import { createHash, createPublicKey } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,6 +30,12 @@ export function redact(text, secrets) {
   let out = text;
   for (const s of secrets) if (s && s.length >= 3) out = out.split(s).join('[removed]');
   return out;
+}
+// A vocabulary too big for one repository secret is split over GOLDEN_VOCABULARY_1, _2, ... in order.
+export function joinVocabulary(env) {
+  let all = env.GOLDEN_VOCABULARY || '';
+  for (let i = 1; i <= 8 && env['GOLDEN_VOCABULARY_' + i]; i++) all += env['GOLDEN_VOCABULARY_' + i];
+  return all;
 }
 export function loadVocabulary(packed) {
   if (!packed) return [];
@@ -103,7 +109,7 @@ ${good ? '' : `<div class="card bad"><h2>${v('Why it stopped')}</h2><p>${esc(met
 <div class="card"><h2>${v('What is inside')}</h2><p>${v(INSIDE[meta.kind] || '')}</p></div>
 <div class="card"><h2>${v('When')}</h2><p>${esc(when(meta.startedUtc))} ${v('to')} ${esc(when(meta.finishedUtc))}</p></div>
 <div class="card"><h2>${v('Sizes')}</h2>${meta.image ? `<p>${v('Disk')}: ${human(meta.image.bytes)}. ${v('Encrypted parts')}: ${esc(meta.image.parts)}, ${human(meta.image.encryptedBytes)}.</p>` : `<p>${v('No image was published.')}</p>`}</div>
-<div class="card"><h2>${v('Proof')}</h2>${meta.image ? `<p class="mono">${esc(meta.image.sha256)}</p><p>${v('SHA-256 of the disk, recorded before it was encrypted.')}</p>` : ''}<p><a href="${esc(meta.runUrl)}">${v('Build run')} ${esc(meta.runId)}</a></p><p class="mono">${v('Key')} ${esc(meta.keyId || '')}<br>${v('Builder commit')} ${esc(meta.commit || '')}</p></div>
+<div class="card"><h2>${v('Proof')}</h2>${meta.image && meta.image.sha256 ? `<p class="mono">${esc(meta.image.sha256)}</p><p>${v('SHA-256 of the disk, recorded before it was encrypted.')}</p>` : ''}<p><a href="${esc(meta.runUrl)}">${v('Build run')} ${esc(meta.runId)}</a></p><p class="mono">${v('Key')} ${esc(meta.keyId || '')}<br>${v('Builder commit')} ${esc(meta.commit || '')}</p></div>
 </div>${pictures.map((p) => `<div class="card" style="margin-top:16px"><h2>${v('Last screen of the machine')}</h2><img alt="${v('Screenshot of the virtual machine when it stopped')}" src="${esc(p)}"></div>`).join('')}</section>
 <section id="s-timeline" role="tabpanel" aria-labelledby="t-timeline" hidden><div class="card"><h2>${v('Steps on the runner')}</h2>${bars(steps, false) || `<p>${v('No step times were recorded.')}</p>`}</div><div class="card" style="margin-top:16px"><h2>${v('Inside the machine')}</h2>${bars(inner, true) || `<p>${v('The machine reported nothing.')}</p>`}</div></section>
 <section id="s-logs" role="tabpanel" aria-labelledby="t-logs" hidden><div class="card"><div class="bar-top"><label>${v('Log')}<select id="which">${names.map((n, i) => `<option value="${i}">${esc(n)}</option>`).join('')}</select></label><label>${v('Find')}<input id="find" type="search" autocomplete="off"></label></div><p id="found" role="status"></p><pre id="log" tabindex="0"></pre><p style="margin-top:12px">${names.map((n) => `<a href="logs/${encodeURIComponent(n)}">${esc(n)}</a>`).join(' · ')}</p></div></section>
@@ -127,14 +133,12 @@ details{background:#26232b;border-radius:24px;padding:4px 20px;margin:12px 0}sum
 </main><script>(function(){var b=[].slice.call(document.querySelectorAll('.steps button')),s=[].slice.call(document.querySelectorAll('.step'));function go(n){b.forEach(function(x,i){x.setAttribute('aria-pressed',i===n);s[i].hidden=i!==n;});}b.forEach(function(x,i){x.onclick=function(){go(i)};});go(0);})();</script></body></html>`;
 }
 
-// What a build was, from GitHub's own step times and the files it made.
-export function makeMeta(jobs, { env, imageDir, logs, ownerPem }) {
-  const job = (jobs.jobs || []).find((j) => j.name === 'build') || (jobs.jobs || [])[0] || { steps: [] };
+// Public metadata comes from workflow steps and generated image metadata, never guest diagnostics.
+export function makeMeta(jobs, { env, imageDir, ownerPem }) {
+  const job = (jobs.jobs || []).find((j) => /(?:^| \/ )build$/.test(j.name)) || (jobs.jobs || [])[0] || { steps: [] };
   const steps = (job.steps || []).filter((s) => s.completed_at && s.conclusion !== 'skipped').map((s) => ({ name: s.name, start: s.started_at, end: s.completed_at, conclusion: s.conclusion }));
   const failed = steps.find((s) => s.conclusion === 'failure');
   const conclusion = env.JOB_STATUS === 'success' ? 'success' : 'failure';
-  const machine = logs.find((l) => /GOLDEN-FAILED/.test(l)) || '';
-  const inside = (/GOLDEN-FAILED (.*)/.exec(machine) || [])[1];
   let image = null;
   if (conclusion === 'success' && existsSync(path.join(imageDir, 'golden.manifest.json'))) {
     const files = readdirSync(imageDir).filter((f) => /^golden\.part\./.test(f));
@@ -142,8 +146,8 @@ export function makeMeta(jobs, { env, imageDir, logs, ownerPem }) {
     const info = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
     image = { bytes: info.bytes || 0, sha256: info.sha256 || '', parts: files.length, encryptedBytes: files.reduce((n, f) => n + statSync(path.join(imageDir, f)).size, 0) };
   }
-  const keyId = ownerPem ? createHash('sha256').update(createPublicKey(ownerPem).export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16) : '';
-  return { version: 1, kind: env.KIND, conclusion, reason: conclusion === 'success' ? '' : (inside || (failed ? `The step "${failed.name}" failed.` : 'The build was stopped.')), runId: Number(env.GITHUB_RUN_ID), runUrl: `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
+  const keyId = ownerPem ? createHash('sha256').update(ownerPem.trim()).digest('hex').slice(0, 16) : '';
+  return { version: 1, kind: env.KIND, conclusion, reason: conclusion === 'success' ? '' : (failed ? `The step "${failed.name}" failed.` : 'The build was stopped.'), runId: Number(env.GITHUB_RUN_ID), runUrl: `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
     commit: env.GITHUB_SHA, keyId, startedUtc: job.started_at, finishedUtc: new Date().toISOString(), steps, image };
 }
 // The newest release of each kind, and a failed run when it is newer than that.
@@ -151,7 +155,8 @@ export function collectBuilds(releases, runs, readJson) {
   const out = [];
   for (const kind of ['configmgr', 'exchange']) {
     const rel = releases.filter((r) => !r.draft && !r.prerelease && new RegExp(`^golden-${kind}-\\d+$`).test(r.tag_name)).sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)))[0];
-    const last = runs.filter((r) => r.display_title === `Golden image ${kind}` && r.status === 'completed').sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0];
+    const publishTitle = new RegExp(`^Golden image ${kind}(?: \\[([a-f0-9]{32})\\])?$`);
+    const last = runs.filter((r) => publishTitle.test(r.display_title) && r.status === 'completed').sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0];
     let good = null;
     const asset = rel && rel.assets.find((x) => x.name === 'build.json');
     if (asset) { try { good = readJson(asset); } catch { good = null; } }
@@ -175,14 +180,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       logs[f] = redact(readFileSync(path.join(dir, f), 'utf8').replace(/\r/g, ''), secrets);
       writeFileSync(path.join(out, 'logs', f), logs[f]);
     }
-    meta.reason = redact(meta.reason || '', secrets);
+    // Guest text is added only to the report directory, which is packaged and then encrypted.
+    const failedMark = meta.conclusion === 'failure'
+      ? parseMarks(logs['machine.log'] || '').find(({ text }) => text.startsWith('GOLDEN-FAILED '))
+      : undefined;
+    meta.reason = failedMark ? failedMark.text.slice('GOLDEN-FAILED '.length) : redact(meta.reason || '', secrets);
     writeFileSync(path.join(out, 'report.json'), JSON.stringify(meta, null, 2));
-    writeFileSync(path.join(out, 'index.html'), renderReport(meta, logs, loadVocabulary(process.env.GOLDEN_VOCABULARY), pictures));
+    writeFileSync(path.join(out, 'index.html'), renderReport(meta, logs, loadVocabulary(joinVocabulary(process.env)), pictures));
     console.log(`report: ${Object.keys(logs).length} logs, ${findProblems(meta, logs).length} problems`);
   } else if (cmd === 'meta' && out) {
-    const dir = arg('logs'), pem = arg('owner');
-    const logs = existsSync(dir) ? readdirSync(dir).filter((f) => /\.log$/.test(f)).map((f) => readFileSync(path.join(dir, f), 'utf8')) : [];
-    writeFileSync(out, JSON.stringify(makeMeta(JSON.parse(readFileSync(arg('jobs'), 'utf8')), { env: process.env, imageDir: arg('image'), logs, ownerPem: pem && existsSync(pem) ? readFileSync(pem, 'utf8') : '' }), null, 2));
+    const pem = arg('owner');
+    writeFileSync(out, JSON.stringify(makeMeta(JSON.parse(readFileSync(arg('jobs'), 'utf8')), { env: process.env, imageDir: arg('image'), ownerPem: pem && existsSync(pem) ? readFileSync(pem, 'utf8') : '' }), null, 2));
   } else if (cmd === 'builds' && out) {
     const gh = (...a) => execFileSync('gh', a, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     const repo = process.env.GITHUB_REPOSITORY;
