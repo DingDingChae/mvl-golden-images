@@ -26,24 +26,6 @@ on:
     secrets:
       MVL_GOLDEN_PUBLIC_KEY:
         required: false
-      MVL_GOLDEN_ADMIN_PASSWORD:
-        required: false
-      MVL_GOLDEN_VOCABULARY_1:
-        required: false
-      MVL_GOLDEN_VOCABULARY_2:
-        required: false
-      MVL_GOLDEN_VOCABULARY_3:
-        required: false
-      MVL_GOLDEN_VOCABULARY_4:
-        required: false
-      MVL_GOLDEN_VOCABULARY_5:
-        required: false
-      MVL_GOLDEN_VOCABULARY_6:
-        required: false
-      MVL_GOLDEN_VOCABULARY_7:
-        required: false
-      MVL_GOLDEN_VOCABULARY_8:
-        required: false
 
 env:
   ORAS_VERSION: 1.4.0
@@ -60,14 +42,19 @@ jobs:
     env:
       KIND: ${{ inputs.kind }}
     steps:
+      - name: Require a disposable GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: exit 1
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Prepare workspace
         run: |
           case "$KIND" in test|configmgr|exchange) ;; *) echo "::error::Unknown image kind."; exit 1 ;; esac
-          mkdir -m 700 -p "$WORK/out"
-          chmod 700 "$WORK"
+          echo 'Runner selection: ubuntu-24.04 (GitHub-hosted). Golden image jobs require a disposable runner.' >> "$GITHUB_STEP_SUMMARY"
+          umask 077
+          mkdir -p "$WORK/out"
+          chmod 700 "$WORK" "$WORK/out"
       - name: Owner key
         if: "!inputs.verify_only"
         env:
@@ -97,7 +84,7 @@ jobs:
 
       # ---------- Windows Server images ----------
       - name: Free disk space
-        if: inputs.kind != 'test'
+        if: inputs.kind != 'test' && runner.environment == 'github-hosted'
         run: |
           exec > >(tee -a "$WORK/runner.log") 2>&1
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /usr/local/.ghcup \
@@ -139,22 +126,11 @@ jobs:
           get cfg/mvl/vc_redist.x64.exe 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
           get cfg/mvl/vc_redist.x86.exe 'https://aka.ms/vs/17/release/vc_redist.x86.exe'
           ls -l win.iso sql.iso cfg/mvl
-      - name: Prepare guest setup credential
-        if: inputs.kind != 'test' && !inputs.verify_only
-        env:
-          MVL_GOLDEN_ADMIN_PASSWORD: ${{ secrets.MVL_GOLDEN_ADMIN_PASSWORD }}
-        run: |
-          pw="$MVL_GOLDEN_ADMIN_PASSWORD"
-          if [ -z "$pw" ]; then echo "::error::The MVL_GOLDEN_ADMIN_PASSWORD secret is missing. Set up golden images again from Material VM Labs with an Administrator password."; exit 1; fi
-          echo "::add-mask::$pw"
-          umask 077
-          printf '%s' "$pw" > "$WORK/setup-password"
       - name: Generate a temporary guest setup credential
-        if: inputs.kind != 'test' && inputs.verify_only
+        if: inputs.kind != 'test'
         run: |
           umask 077
           pw="Aa1!$(openssl rand -hex 24)"
-          echo "::add-mask::$pw"
           printf '%s' "$pw" > "$WORK/setup-password"
       - name: Build media
         if: inputs.kind != 'test'
@@ -164,7 +140,9 @@ jobs:
           rm -f setup-password
           enc() { printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0; }
           a=$(enc "${pw}AdministratorPassword"); l=$(enc "${pw}Password")
-          echo "::add-mask::$a"; echo "::add-mask::$l"
+          umask 077
+          printf '%s\n' "$pw" "$a" "$l" > report-redact
+          unset pw
           sed -e "s|@@ADMIN_PW@@|$a|" -e "s|@@AUTOLOGON_PW@@|$l|" "$GITHUB_WORKSPACE/golden/golden-autounattend.xml" > cfg/autounattend.xml
           cp "$GITHUB_WORKSPACE/golden/golden-prep.ps1" cfg/mvl/
           printf '%s' "$KIND" > cfg/mvl/kind.txt
@@ -182,7 +160,9 @@ jobs:
           cd "$WORK"
           touch serial.log
           sqldisc=()
-          if [ -f sql.iso ]; then sqldisc=(-drive file=sql.iso,media=cdrom,readonly=on,if=none,id=cd2 -device ide-cd,drive=cd2,bus=ide.2); fi
+          if [ -f sql.iso ]; then
+            sqldisc=(-drive 'file=sql.iso,media=cdrom,readonly=on,if=none,id=cd2' -device 'ide-cd,drive=cd2,bus=ide.2')
+          fi
           qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 4 -m 10G -display none \
             -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -drive if=pflash,format=raw,file=vars.fd \
@@ -195,7 +175,7 @@ jobs:
             -serial file:serial.log -monitor unix:mon.sock,server,nowait > qemu.log 2>&1 &
           qpid=$!
           # The Windows disc asks for a key press before it boots; answer it for the first minute.
-          for i in $(seq 1 60); do sleep 1; echo 'sendkey ret' | socat - UNIX-CONNECT:mon.sock >/dev/null 2>&1 || true; done
+          for ((second=0; second<60; second++)); do sleep 1; echo 'sendkey ret' | socat - UNIX-CONNECT:mon.sock >/dev/null 2>&1 || true; done
           shown=0; start=$(date +%s); moved=$start; size=0; why=''
           while kill -0 "$qpid" 2>/dev/null; do
             sleep 30
@@ -228,7 +208,7 @@ jobs:
           if ! wait "$qpid"; then echo "::error::The virtualization process did not exit successfully."; exit 1; fi
           echo "The image was generalized and shut down."
       - name: Collect the last screen for the encrypted report
-        if: always() && inputs.kind != 'test' && !inputs.verify_only
+        if: always() && inputs.kind != 'test' && !inputs.verify_only && runner.environment == 'github-hosted'
         run: |
           if [ ! -d "$WORK" ]; then exit 0; fi
           cd "$WORK"
@@ -245,7 +225,7 @@ jobs:
         if: inputs.verify_only
         run: bash golden/verify-image.sh
       - name: Remove verification files
-        if: always() && inputs.verify_only
+        if: always() && inputs.verify_only && runner.environment == 'github-hosted'
         run: |
           # This fixed workspace belongs exclusively to the current hosted job.
           rm -rf -- /home/runner/golden
@@ -284,14 +264,16 @@ jobs:
           ref="ghcr.io/${repo}/golden-$KIND"
           echo "$GH_TOKEN" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           cd "$WORK/out"
-          files=$(ls | sort | sed 's/$/:application\/octet-stream/' | tr '\n' ' ')
-          oras push "${ref}:run-${GITHUB_RUN_ID}" --artifact-type application/vnd.materialvmlabs.golden.v1 $files
+          shopt -s failglob
+          files=()
+          for file in ./*; do files+=("${file#./}:application/octet-stream"); done
+          oras push "${ref}:run-${GITHUB_RUN_ID}" --artifact-type application/vnd.materialvmlabs.golden.v1 -- "${files[@]}"
           oras tag "${ref}:run-${GITHUB_RUN_ID}" latest
           echo "Published ${ref}:run-${GITHUB_RUN_ID} and :latest" >> "$GITHUB_STEP_SUMMARY"
 
       # ---------- the report, made for every build, also a failed one ----------
       - name: Report details
-        if: always() && !inputs.verify_only
+        if: always() && !inputs.verify_only && runner.environment == 'github-hosted'
         env:
           GH_TOKEN: ${{ github.token }}
           JOB_STATUS: ${{ job.status }}
@@ -305,20 +287,11 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" > "$WORK/jobs.json"
           node golden/golden-report.mjs meta "$WORK/meta.json" --jobs "$WORK/jobs.json" --image "$WORK/out" --owner "$WORK/owner.pem"
       - name: Report as a web page, a container image and a desktop app
-        if: always() && !inputs.verify_only
-        env:
-          GOLDEN_REDACT: ${{ secrets.MVL_GOLDEN_ADMIN_PASSWORD }}
-          GOLDEN_VOCABULARY_1: ${{ secrets.MVL_GOLDEN_VOCABULARY_1 }}
-          GOLDEN_VOCABULARY_2: ${{ secrets.MVL_GOLDEN_VOCABULARY_2 }}
-          GOLDEN_VOCABULARY_3: ${{ secrets.MVL_GOLDEN_VOCABULARY_3 }}
-          GOLDEN_VOCABULARY_4: ${{ secrets.MVL_GOLDEN_VOCABULARY_4 }}
-          GOLDEN_VOCABULARY_5: ${{ secrets.MVL_GOLDEN_VOCABULARY_5 }}
-          GOLDEN_VOCABULARY_6: ${{ secrets.MVL_GOLDEN_VOCABULARY_6 }}
-          GOLDEN_VOCABULARY_7: ${{ secrets.MVL_GOLDEN_VOCABULARY_7 }}
-          GOLDEN_VOCABULARY_8: ${{ secrets.MVL_GOLDEN_VOCABULARY_8 }}
+        if: always() && !inputs.verify_only && runner.environment == 'github-hosted'
         run: |
           cd "$WORK"
-          node "$GITHUB_WORKSPACE/golden/golden-report.mjs" site bundle/site --meta meta.json --logs logs
+          trap 'rm -f report-redact setup-password cfg.iso cfg/autounattend.xml' EXIT
+          node "$GITHUB_WORKSPACE/golden/golden-report.mjs" site bundle/site --meta meta.json --logs logs --redact report-redact
           mkdir -p ctx && cp -r bundle/site ctx/site
           printf 'FROM %s\nCOPY site /usr/share/nginx/html\nLABEL org.opencontainers.image.title="Golden image build report"\n' "$NGINX" > ctx/Dockerfile
           docker build -q -t "golden-report-$KIND:run-$GITHUB_RUN_ID" ctx
@@ -332,11 +305,11 @@ jobs:
           cp "$GITHUB_WORKSPACE/golden/report-desktop.cjs" desktop/resources/app/main.cjs
           printf '{"name":"golden-build-report","productName":"Golden build report","version":"1.0.0","main":"main.cjs"}' > desktop/resources/app/package.json
           (cd desktop && zip -q -r -5 ../bundle/desktop.zip .)
-          printf '{"version":1,"kind":"%s","runId":%s,"image":"golden-report-%s:run-%s","desktop":"Golden build report.exe"}' "$KIND" "$GITHUB_RUN_ID" "$KIND" "$GITHUB_RUN_ID" > bundle/bundle.json
+          printf '{"version":2,"reportPrivacy":"neutral-v1","kind":"%s","runId":%s,"image":"golden-report-%s:run-%s","desktop":"Golden build report.exe"}' "$KIND" "$GITHUB_RUN_ID" "$KIND" "$GITHUB_RUN_ID" > bundle/bundle.json
           tar -cf report.tar -C bundle .
           ls -l bundle
       - name: Encrypt and publish the report
-        if: always() && !inputs.verify_only
+        if: always() && !inputs.verify_only && runner.environment == 'github-hosted'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -347,8 +320,13 @@ jobs:
           repo=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           ref="ghcr.io/${repo}/golden-report-$KIND"
           echo "$GH_TOKEN" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          (cd out-report && oras push "${ref}:run-${GITHUB_RUN_ID}" --artifact-type application/vnd.materialvmlabs.golden.v1 $(ls | sort | sed 's/$/:application\/octet-stream/' | tr '\n' ' ') && oras tag "${ref}:run-${GITHUB_RUN_ID}" latest)
-          (cd out-report && zip -q -0 "../golden-report-$KIND.zip" *)
+          cd out-report
+          shopt -s failglob
+          files=()
+          for file in ./*; do files+=("${file#./}:application/octet-stream"); done
+          oras push "${ref}:run-${GITHUB_RUN_ID}" --artifact-type application/vnd.materialvmlabs.golden.v1 -- "${files[@]}"
+          oras tag "${ref}:run-${GITHUB_RUN_ID}" latest
+          zip -q -0 "../golden-report-$KIND.zip" ./*
       - name: Release for manual download
         if: success() && !inputs.verify_only
         env:
